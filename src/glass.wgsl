@@ -7,7 +7,9 @@
 fn disk(d:f32,r:f32)->f32{return 1.-smoothstep(r-1.,r+1.,d);}
 fn glow(x:f32)->f32{return exp(-x*x);}
 @fragment fn fs(@builtin(position) pos:vec4f)->@location(0) vec4f{
- let uv=pos.xy/state.xy;
+ let base=vec2f(1432,944);
+ let scale=min(state.x/base.x,state.y/base.y);
+ let uv=(pos.xy-state.xy*.5)/(base*scale)+.5;
  let p=uv*vec2f(1432,944);
  let d=p-vec2f(716,299);
  let r=length(d);

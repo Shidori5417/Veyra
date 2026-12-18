@@ -16,6 +16,9 @@ pub enum Action {
 }
 use Action::*;
 pub fn hit(x: f32, y: f32, panel: bool) -> Action {
+    if !(0. ..1432.).contains(&x) || !(0. ..944.).contains(&y) {
+        return None;
+    }
     if y < 80. {
         return match x as i32 {
             1350.. => Exit,

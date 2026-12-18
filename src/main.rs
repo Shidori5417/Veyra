@@ -63,6 +63,8 @@ enum Status {
     Failed,
 }
 struct App {
+    #[cfg(windows)]
+    tray: Option<tray_icon::TrayIcon>,
     window: Option<Arc<Window>>,
     gpu: Option<render::Renderer>,
     canvas: Option<ui::Canvas>,
@@ -79,7 +81,7 @@ struct App {
     change: Instant,
     from: f32,
     stop: Arc<AtomicBool>,
-    rx: Option<mpsc::Receiver<Result<u64, ()>>>,
+    rx: Option<mpsc::Receiver<network::Event>>,
     last: u64,
 }
 impl App {
@@ -128,7 +130,14 @@ impl App {
                 self.disconnect();
                 el.exit()
             }
-            Action::Min => win.set_minimized(true),
+            Action::Min => {
+                #[cfg(windows)]
+                if self.tray.is_some() {
+                    win.set_visible(false);
+                    return;
+                }
+                win.set_minimized(true)
+            }
             Action::Max => win.set_maximized(!win.is_maximized()),
             Action::Drag => {
                 let _ = win.drag_window();
@@ -187,6 +196,39 @@ impl ApplicationHandler for App {
         self.gpu = Some(pollster::block_on(render::Renderer::new(win.clone())));
         self.canvas = Some(ui::Canvas::new());
         self.window = Some(win.clone());
+        #[cfg(windows)]
+        {
+            let mut pixels = Vec::new();
+            for y in 0..32i32 {
+                for x in 0..32i32 {
+                    let inner = (2 * x - 31).abs();
+                    let alpha = if (4..29).contains(&y) && (22 - y..=34 - y).contains(&inner) {
+                        255
+                    } else {
+                        0
+                    };
+                    pixels.extend([55, 85, 255, alpha]);
+                }
+            }
+            if let Ok(icon) = tray_icon::Icon::from_rgba(pixels, 32, 32) {
+                self.tray = tray_icon::TrayIconBuilder::new()
+                    .with_tooltip("Veyra")
+                    .with_icon(icon)
+                    .build()
+                    .ok();
+                let weak = Arc::downgrade(&win);
+                tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+                    if matches!(event, tray_icon::TrayIconEvent::Click { .. })
+                        && let Some(w) = weak.upgrade()
+                    {
+                        w.set_visible(true);
+                        w.set_minimized(false);
+                        w.focus_window();
+                        w.request_redraw()
+                    }
+                }));
+            }
+        }
         if self.settings.auto && !self.preview {
             self.act(Action::Power, el)
         }
@@ -205,9 +247,10 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let scale = (s.width as f32 / 1432.).min(s.height as f32 / 944.);
                 let hit = screen::hit(
-                    position.x as f32 * 1432. / s.width as f32,
-                    position.y as f32 * 944. / s.height as f32,
+                    (position.x as f32 - s.width as f32 / 2.) / scale + 716.,
+                    (position.y as f32 - s.height as f32 / 2.) / scale + 472.,
                     self.panel,
                 );
                 if self.hover != hit {
@@ -238,7 +281,12 @@ impl ApplicationHandler for App {
                     _ => {}
                 }
             }
-            WindowEvent::RedrawRequested if !self.hidden => {
+            WindowEvent::RedrawRequested
+                if !self.hidden
+                    && win.is_visible() != Some(false)
+                    && s.width > 0
+                    && s.height > 0 =>
+            {
                 if self.dirty {
                     let mut c = self.canvas.take().unwrap();
                     screen::paint(&mut c, self);
@@ -263,7 +311,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if let Some(value) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
             match value {
-                Ok(ms) => {
+                network::Event::Verified(ms) => {
                     if self.status != Status::Connected {
                         self.start = Instant::now();
                         self.set(Status::Connected)
@@ -275,7 +323,11 @@ impl ApplicationHandler for App {
                     }
                     self.dirty = true
                 }
-                Err(()) => {
+                network::Event::Retry => {
+                    self.ms = None;
+                    self.set(Status::Checking)
+                }
+                network::Event::Failed => {
                     self.disconnect();
                     self.set(Status::Failed)
                 }
@@ -288,6 +340,10 @@ impl ApplicationHandler for App {
         }
         if self.dirty
             && !self.hidden
+            && self
+                .window
+                .as_ref()
+                .is_some_and(|w| w.is_visible() != Some(false))
             && let Some(w) = &self.window
         {
             w.request_redraw()
@@ -309,6 +365,8 @@ impl ApplicationHandler for App {
 fn main() {
     let preview = std::env::args().any(|a| a == "--preview");
     let mut app = App {
+        #[cfg(windows)]
+        tray: None,
         window: None,
         gpu: None,
         canvas: None,

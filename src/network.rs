@@ -11,6 +11,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub enum Event {
+    Verified(u64),
+    Retry,
+    Failed,
+}
 type Stop = Arc<AtomicBool>;
 const TIMEOUT: Duration = Duration::from_secs(5);
 fn allowed(host: &str) -> bool {
@@ -157,6 +162,10 @@ fn probe(port: u16) -> io::Result<u64> {
         return Err(io::ErrorKind::NotConnected.into());
     }
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(
+        deprecated,
+        reason = "Ring supports the GNU Windows cross-build. This probe carries no user data or credentials."
+    )]
     let config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
@@ -195,7 +204,7 @@ fn launch(port: u16) -> io::Result<()> {
 fn launch(_: u16) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
-fn session(profile: usize, stop: Stop, tx: &Sender<Result<u64, ()>>) -> io::Result<()> {
+fn session(profile: usize, stop: Stop, tx: &Sender<Event>) -> io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
@@ -225,14 +234,35 @@ fn session(profile: usize, stop: Stop, tx: &Sender<Result<u64, ()>>) -> io::Resu
         }
     });
     let mut first = true;
+    let mut retries = 0;
     while !stop.load(Ordering::Acquire) {
-        let ms = probe(port).or_else(|e| {
+        let result = probe(port).or_else(|e| {
             if profile != 0 || stop.load(Ordering::Acquire) {
                 return Err(e);
             }
             split.fetch_xor(true, Ordering::AcqRel);
             probe(port)
-        })?;
+        });
+        let ms = match result {
+            Ok(ms) => {
+                retries = 0;
+                ms
+            }
+            Err(_) if !first && retries < 3 => {
+                if tx.send(Event::Retry).is_err() {
+                    break;
+                }
+                for _ in 0..(3 << retries) {
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+                retries += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -240,7 +270,7 @@ fn session(profile: usize, stop: Stop, tx: &Sender<Result<u64, ()>>) -> io::Resu
             launch(port)?;
             first = false;
         }
-        if tx.send(Ok(ms)).is_err() {
+        if tx.send(Event::Verified(ms)).is_err() {
             break;
         }
         for _ in 0..60 {
@@ -252,10 +282,10 @@ fn session(profile: usize, stop: Stop, tx: &Sender<Result<u64, ()>>) -> io::Resu
     }
     Ok(())
 }
-pub fn run(profile: usize, stop: Stop, tx: Sender<Result<u64, ()>>) {
+pub fn run(profile: usize, stop: Stop, tx: Sender<Event>) {
     if session(profile, stop.clone(), &tx).is_err() {
         stop.store(true, Ordering::Release);
-        let _ = tx.send(Err(()));
+        let _ = tx.send(Event::Failed);
     }
 }
 #[test]
